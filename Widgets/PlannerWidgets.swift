@@ -827,20 +827,35 @@ struct WeekStripWidget: Widget {
     }
 }
 
+
 // MARK: - Countdown configuration
 
 struct CountdownConfiguration: WidgetConfigurationIntent {
+
     static var title: LocalizedStringResource = "Countdown Settings"
 
     static var description = IntentDescription(
-        "Choose a date to count down to."
+        "Choose a title and target date for your countdown."
     )
 
-    @Parameter(title: "Countdown title")
+    @Parameter(
+        title: "Countdown title",
+        default: "My Deadline"
+    )
     var countdownTitle: String
 
-    @Parameter(title: "Target date")
+    @Parameter(
+        title: "Target date",
+        default: Date()
+    )
     var targetDate: Date
+
+    static var parameterSummary: some ParameterSummary {
+        Summary {
+            \.$countdownTitle
+            \.$targetDate
+        }
+    }
 
     init() {
         countdownTitle = "My Deadline"
@@ -851,6 +866,7 @@ struct CountdownConfiguration: WidgetConfigurationIntent {
         ) ?? Date()
     }
 }
+
 
 // MARK: - Countdown entry
 
