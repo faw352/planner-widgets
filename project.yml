@@ -20,6 +20,8 @@ targets:
         UILaunchScreen: {}
         NSCalendarsFullAccessUsageDescription: Show your calendar events in widgets.
         NSCalendarsUsageDescription: Show your calendar events in widgets.
+                NSRemindersFullAccessUsageDescription: Show and manage your reminders in Planner Widgets.
+        NSRemindersUsageDescription: Show and manage your reminders in Planner Widgets.
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.plannerwidgets.app
