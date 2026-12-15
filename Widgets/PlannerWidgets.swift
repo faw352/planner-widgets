@@ -158,7 +158,7 @@ struct MonthAgendaView: View {
                 .frame(maxWidth: .infinity)
             VStack(alignment: .leading, spacing: 6) {
                 if today.isEmpty {
-                    Text("No events today")
+                    Text("No events · auth \(EKEventStore.authorizationStatus(for: .event).rawValue)")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.subtle)
                 }
