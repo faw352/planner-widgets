@@ -3,6 +3,8 @@ import SwiftUI
 import EventKit
 import AppIntents
 
+// MARK: - Refresh button
+
 struct RefreshIntent: AppIntent {
     static var title: LocalizedStringResource = "Refresh"
 
@@ -16,9 +18,10 @@ struct RefreshButton: View {
     var body: some View {
         Button(intent: RefreshIntent()) {
             Image(systemName: "arrow.clockwise")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Theme.subtle)
-                .padding(6)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(Theme.ink)
+                .frame(width: 26, height: 26)
+                .background(Theme.ink.opacity(0.12), in: Circle())
         }
         .buttonStyle(.plain)
     }
@@ -72,7 +75,7 @@ struct DayProvider: TimelineProvider {
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<DayEntry>) -> Void) {
         let now = Date()
-        let next = Calendar.current.date(byAdding: .minute, value: 30, to: now)!
+        let next = Calendar.current.date(byAdding: .minute, value: 15, to: now)!
         completion(Timeline(entries: [DayEntry(date: now)], policy: .after(next)))
     }
 }
@@ -180,7 +183,7 @@ struct MonthAgendaView: View {
                 .frame(maxWidth: .infinity)
             VStack(alignment: .leading, spacing: 6) {
                 if today.isEmpty {
-                    Text("No events · auth \(EKEventStore.authorizationStatus(for: .event).rawValue)")
+                    Text("No events today")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Theme.subtle)
                 }
@@ -188,7 +191,10 @@ struct MonthAgendaView: View {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        } .overlay(alignment: .bottomTrailing) { RefreshButton() }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            RefreshButton()
+        }
         .containerBackground(Theme.cardBg, for: .widget)
     }
 }
@@ -237,6 +243,10 @@ struct YearProgressView: View {
                 Text("\(left) days left")
             }
             .font(.system(size: 11))
+
+            Text("build 2")
+                .font(.system(size: 8))
+                .foregroundStyle(Theme.subtle)
         }
         .foregroundStyle(Theme.ink)
         .containerBackground(Theme.cardBg, for: .widget)
@@ -285,7 +295,9 @@ struct WeekStripView: View {
 
                     ForEach(dayEvents.prefix(maxChips)) { ev in
                         HStack(spacing: 2) {
-                            RoundedRectangle(cornerRadius: 1).fill(ev.color).frame(width: 2)
+                            RoundedRectangle(cornerRadius: 1)
+                                .fill(ev.color)
+                                .frame(width: 2, height: 12)
                             Text(ev.title)
                                 .font(.system(size: 8, weight: .semibold))
                                 .foregroundStyle(.white)
@@ -306,7 +318,10 @@ struct WeekStripView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-        } .overlay(alignment: .bottomTrailing) { RefreshButton() }
+        }
+        .overlay(alignment: .bottomTrailing) {
+            RefreshButton()
+        }
         .containerBackground(Theme.cardBg, for: .widget)
     }
 }
