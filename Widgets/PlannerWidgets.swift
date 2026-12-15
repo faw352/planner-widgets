@@ -1,6 +1,28 @@
 import WidgetKit
 import SwiftUI
 import EventKit
+import AppIntents
+
+struct RefreshIntent: AppIntent {
+    static var title: LocalizedStringResource = "Refresh"
+
+    func perform() async throws -> some IntentResult {
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+struct RefreshButton: View {
+    var body: some View {
+        Button(intent: RefreshIntent()) {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 11, weight: .bold))
+                .foregroundStyle(Theme.subtle)
+                .padding(6)
+        }
+        .buttonStyle(.plain)
+    }
+}
 
 // MARK: - Model & event loading
 
@@ -166,7 +188,7 @@ struct MonthAgendaView: View {
                 Spacer(minLength: 0)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
+        } .overlay(alignment: .bottomTrailing) { RefreshButton() }
         .containerBackground(Theme.cardBg, for: .widget)
     }
 }
@@ -284,7 +306,7 @@ struct WeekStripView: View {
                 }
                 .frame(maxWidth: .infinity)
             }
-        }
+        } .overlay(alignment: .bottomTrailing) { RefreshButton() }
         .containerBackground(Theme.cardBg, for: .widget)
     }
 }
