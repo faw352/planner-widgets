@@ -828,7 +828,7 @@ struct WeekStripWidget: Widget {
 }
 
 
-/
+
 // MARK: - Countdown configuration
 
 struct CountdownConfiguration: WidgetConfigurationIntent {
