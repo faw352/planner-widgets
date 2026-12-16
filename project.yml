@@ -49,3 +49,4 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.plannerwidgets.app.widgets
+        CODE_SIGN_ENTITLEMENTS: Widgets/Widgets.entitlements
