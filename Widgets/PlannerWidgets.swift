@@ -1,1225 +1,322 @@
 
-import WidgetKit
+
 import SwiftUI
 import EventKit
-import AppIntents
-import Foundation
+import WidgetKit
+import Combine
 
-// MARK: - Theme
+// MARK: - App Theme
 
-enum Theme {
-    static let ink = Color(red: 0.12, green: 0.10, blue: 0.09)
-    static let subtle = Color(red: 0.35, green: 0.30, blue: 0.27)
-    static let cardBg = Color(red: 0.96, green: 0.89, blue: 0.80)
-    static let todayPurple = Color(red: 0.86, green: 0.58, blue: 0.96)
-    static let todayDark = Color(white: 0.22)
+enum PlannerTheme {
+    static let background = Color(red: 0.98, green: 0.94, blue: 0.91)
+    static let card = Color(red: 1.00, green: 0.97, blue: 0.94)
+    static let purple = Color(red: 0.47, green: 0.25, blue: 0.57)
+    static let lightPurple = Color(red: 0.91, green: 0.83, blue: 0.92)
+    static let brown = Color(red: 0.22, green: 0.15, blue: 0.18)
+    static let muted = Color(red: 0.55, green: 0.47, blue: 0.48)
+    static let gold = Color(red: 0.83, green: 0.59, blue: 0.30)
 }
 
-var mondayCalendar: Calendar {
-    var calendar = Calendar(identifier: .gregorian)
-    calendar.firstWeekday = 2
-    return calendar
-}
+// MARK: - Shared App Group Storage
 
-// MARK: - Selected day
-
-enum DaySelection {
+enum SharedDaySelection {
     private static let key = "selectedDayTimestamp"
+    private static let groupID = "group.com.plannerwidgets.shared"
+
+    private static var defaults: UserDefaults? {
+        UserDefaults(suiteName: groupID)
+    }
 
     static func current() -> Date? {
-        let value = UserDefaults.standard.double(forKey: key)
-        return value == 0 ? nil : Date(timeIntervalSince1970: value)
-    }
+        guard let defaults else {
+            return nil
+        }
 
-    static func toggle(_ timestamp: Double) {
-        let day = mondayCalendar.startOfDay(
+        let timestamp = defaults.double(forKey: key)
+
+        guard timestamp != 0 else {
+            return nil
+        }
+
+        return Calendar.current.startOfDay(
             for: Date(timeIntervalSince1970: timestamp)
         )
-
-        if let current = current(),
-           mondayCalendar.isDate(current, inSameDayAs: day) {
-            UserDefaults.standard.removeObject(forKey: key)
-        } else {
-            UserDefaults.standard.set(
-                day.timeIntervalSince1970,
-                forKey: key
-            )
-        }
-    }
-}
-
-// MARK: - Refresh intent
-
-struct RefreshIntent: AppIntent {
-    static var title: LocalizedStringResource = "Refresh Planner"
-
-    func perform() async throws -> some IntentResult {
-        WidgetCenter.shared.reloadAllTimelines()
-        return .result()
-    }
-}
-
-// MARK: - Select day intent
-
-struct SelectDayIntent: AppIntent {
-    static var title: LocalizedStringResource = "Select Day"
-
-    @Parameter(title: "Timestamp")
-    var timestamp: Double
-
-    init() {}
-
-    init(timestamp: Double) {
-        self.timestamp = timestamp
     }
 
-    func perform() async throws -> some IntentResult {
-        DaySelection.toggle(timestamp)
-        WidgetCenter.shared.reloadAllTimelines()
-        return .result()
-    }
-}
-
-// MARK: - Complete reminder intent
-
-struct CompleteReminderIntent: AppIntent {
-    static var title: LocalizedStringResource = "Complete Reminder"
-
-    @Parameter(title: "Reminder ID")
-    var reminderID: String
-
-    init() {}
-
-    init(reminderID: String) {
-        self.reminderID = reminderID
-    }
-
-    func perform() async throws -> some IntentResult {
-        let store = EKEventStore()
-
-        guard let reminder = store.calendarItem(
-            withIdentifier: reminderID
-        ) as? EKReminder else {
-            throw NSError(
-                domain: "PlannerWidgets",
-                code: 404,
-                userInfo: [
-                    NSLocalizedDescriptionKey: "Reminder not found."
-                ]
-            )
+    static func save(_ date: Date) {
+        guard let defaults else {
+            return
         }
 
-        reminder.isCompleted = true
-        reminder.completionDate = Date()
+        let normalizedDate = Calendar.current.startOfDay(for: date)
 
-        try store.save(reminder, commit: true)
+        defaults.set(
+            normalizedDate.timeIntervalSince1970,
+            forKey: key
+        )
+    }
 
-        WidgetCenter.shared.reloadAllTimelines()
-        return .result()
+    static func clear() {
+        defaults?.removeObject(forKey: key)
     }
 }
 
-// MARK: - Refresh button
+// MARK: - Data Models
 
-struct RefreshButton: View {
-    var body: some View {
-        Button(intent: RefreshIntent()) {
-            Image(systemName: "arrow.clockwise")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Theme.ink)
-                .frame(width: 22, height: 22)
-                .background(Theme.ink.opacity(0.12), in: Circle())
-        }
-        .buttonStyle(.plain)
-    }
-}
-
-// MARK: - Calendar event model
-
-struct CalEvent: Identifiable {
+struct PlannerEvent: Identifiable {
     let id: String
     let title: String
     let start: Date
     let end: Date
-    let color: Color
-    let location: String?
-    let isAllDay: Bool
 }
 
-// MARK: - Calendar event loader
+struct PlannerTask: Identifiable {
+    let id: String
+    let title: String
+    let dueDate: Date?
+}
 
-enum EventLoader {
-    static let store = EKEventStore()
+// MARK: - Planner Data
 
-    static func events(from start: Date, to end: Date) -> [CalEvent] {
+@MainActor
+final class PlannerStore: ObservableObject {
+
+    @Published var events: [PlannerEvent] = []
+    @Published var selectedDayEvents: [PlannerEvent] = []
+    @Published var tasks: [PlannerTask] = []
+
+    @Published var calendarStatus = "Not requested yet"
+    @Published var remindersStatus = "Not requested yet"
+
+    @Published var selectedDate: Date =
+        SharedDaySelection.current()
+        ?? Calendar.current.startOfDay(for: Date())
+
+    private let store = EKEventStore()
+
+    init() {
+        refreshStatuses()
+    }
+
+    // MARK: Permissions
+
+    func refreshStatuses() {
+        let calendar = EKEventStore.authorizationStatus(for: .event)
+        let reminders = EKEventStore.authorizationStatus(for: .reminder)
+
+        calendarStatus = accessText(calendar)
+        remindersStatus = accessText(reminders)
+    }
+
+    private func accessText(_ status: EKAuthorizationStatus) -> String {
+        if #available(iOS 17.0, *) {
+            if status == .fullAccess {
+                return "Access granted"
+            }
+        } else if status == .authorized {
+            return "Access granted"
+        }
+
+        switch status {
+        case .denied:
+            return "Access denied"
+
+        case .restricted:
+            return "Access restricted"
+
+        case .notDetermined:
+            return "Not requested yet"
+
+        default:
+            return "Limited or unavailable"
+        }
+    }
+
+    // MARK: Calendar Permission
+
+    func requestCalendarAccess() async {
+        do {
+            let granted: Bool
+
+            if #available(iOS 17.0, *) {
+                granted = try await store.requestFullAccessToEvents()
+            } else {
+                granted = try await store.requestAccess(to: .event)
+            }
+
+            refreshStatuses()
+
+            if granted {
+                loadEvents()
+                loadSelectedDayEvents()
+            }
+
+            WidgetCenter.shared.reloadAllTimelines()
+
+        } catch {
+            calendarStatus = "Could not request access"
+        }
+    }
+
+    // MARK: Reminders Permission
+
+    func requestRemindersAccess() async {
+        do {
+            let granted: Bool
+
+            if #available(iOS 17.0, *) {
+                granted = try await store.requestFullAccessToReminders()
+            } else {
+                granted = try await store.requestAccess(to: .reminder)
+            }
+
+            refreshStatuses()
+
+            if granted {
+                loadTasks()
+            }
+
+            WidgetCenter.shared.reloadAllTimelines()
+
+        } catch {
+            remindersStatus = "Could not request access"
+        }
+    }
+
+    // MARK: Refresh
+
+    func refreshData() {
+        refreshStatuses()
+        loadEvents()
+        loadSelectedDayEvents()
+        loadTasks()
+    }
+
+    // MARK: Today's Events
+
+    func loadEvents() {
+        guard calendarStatus == "Access granted" else {
+            events = []
+            return
+        }
+
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+
+        guard let end = calendar.date(
+            byAdding: .day,
+            value: 1,
+            to: start
+        ) else {
+            events = []
+            return
+        }
+
         let predicate = store.predicateForEvents(
             withStart: start,
             end: end,
             calendars: nil
         )
 
-        return store.events(matching: predicate)
+        events = store.events(matching: predicate)
             .sorted { $0.startDate < $1.startDate }
-            .map { event in
-                CalEvent(
-                    id: (event.eventIdentifier ?? UUID().uuidString)
-                        + "\(event.startDate.timeIntervalSince1970)",
-                    title: event.title ?? "Untitled",
-                    start: event.startDate,
-                    end: event.endDate,
-                    color: Color(cgColor: event.calendar.cgColor),
-                    location: event.location,
-                    isAllDay: event.isAllDay
+            .map {
+                PlannerEvent(
+                    id: $0.eventIdentifier ?? UUID().uuidString,
+                    title: $0.title ?? "Untitled event",
+                    start: $0.startDate,
+                    end: $0.endDate
                 )
             }
     }
-}
 
-func eventsOn(_ day: Date, from events: [CalEvent]) -> [CalEvent] {
-    let start = mondayCalendar.startOfDay(for: day)
-    let end = mondayCalendar.date(
-        byAdding: .day,
-        value: 1,
-        to: start
-    )!
+    // MARK: Selected Day Events
 
-    return events.filter {
-        $0.start < end && $0.end > start
-    }
-}
-
-// MARK: - Calendar timeline
-
-struct DayEntry: TimelineEntry {
-    let date: Date
-    let selected: Date
-}
-
-struct DayProvider: TimelineProvider {
-    func placeholder(in context: Context) -> DayEntry {
-        DayEntry(date: .now, selected: .now)
-    }
-
-    func getSnapshot(
-        in context: Context,
-        completion: @escaping (DayEntry) -> Void
-    ) {
-        completion(makeEntry())
-    }
-
-    func getTimeline(
-        in context: Context,
-        completion: @escaping (Timeline<DayEntry>) -> Void
-    ) {
-        let next = Date().addingTimeInterval(900)
-
-        completion(
-            Timeline(
-                entries: [makeEntry()],
-                policy: .after(next)
-            )
-        )
-    }
-
-    private func makeEntry() -> DayEntry {
-        let now = Date()
-
-        return DayEntry(
-            date: now,
-            selected: DaySelection.current() ?? now
-        )
-    }
-}
-
-// MARK: - Event details
-
-struct EventDetailRow: View {
-    let event: CalEvent
-    let titleLines: Int
-
-    private var timeText: String {
-        if event.isAllDay {
-            return "All day"
+    func loadSelectedDayEvents() {
+        guard calendarStatus == "Access granted" else {
+            selectedDayEvents = []
+            return
         }
 
-        let start = event.start.formatted(
-            date: .omitted,
-            time: .shortened
-        )
-        let end = event.end.formatted(
-            date: .omitted,
-            time: .shortened
-        )
-
-        return "\(start) - \(end)"
-    }
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 6) {
-            RoundedRectangle(cornerRadius: 2)
-                .fill(event.color)
-                .frame(width: 3)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(event.title)
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(titleLines)
-
-                Label(timeText, systemImage: "clock")
-                    .font(.system(size: 9))
-                    .foregroundStyle(Theme.subtle)
-
-                if let location = event.location,
-                   !location.isEmpty {
-                    Label(location, systemImage: "mappin")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.subtle)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-    }
-}
-
-// MARK: - Calendar event shortcut
-
-struct CalendarEventLink: View {
-    let event: CalEvent
-
-    var body: some View {
-        if let url = URL(
-            string: "calshow:\(event.start.timeIntervalSince1970)"
-        ) {
-            Link(destination: url) {
-                EventDetailRow(event: event, titleLines: 2)
-            }
-            .buttonStyle(.plain)
-        } else {
-            EventDetailRow(event: event, titleLines: 2)
-        }
-    }
-}
-
-// MARK: - Day details
-
-struct DayDetails: View {
-    let day: Date
-    let events: [CalEvent]
-    let maxShown: Int
-    let titleLines: Int
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                Text(
-                    day.formatted(
-                        .dateTime.weekday(.abbreviated)
-                            .day()
-                            .month(.abbreviated)
-                    )
-                )
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Theme.ink)
-
-                Spacer(minLength: 0)
-                RefreshButton()
-            }
-
-            if events.isEmpty {
-                Text("No events")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(Theme.subtle)
-            } else {
-                ForEach(events.prefix(maxShown)) { event in
-                    CalendarEventLink(event: event)
-                }
-
-                if events.count > maxShown {
-                    Text("+\(events.count - maxShown) more")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.subtle)
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-    }
-}
-
-// MARK: - Month grid
-
-struct MonthGrid: View {
-    let monthStart: Date
-    let today: Date
-    let selected: Date
-    let eventDays: Set<Int>
-
-    private var cells: [Int?] {
-        let calendar = mondayCalendar
-        let count = calendar.range(
-            of: .day,
-            in: .month,
-            for: monthStart
-        )!.count
-
-        let weekday = calendar.component(
-            .weekday,
-            from: monthStart
-        )
-
-        let leading = (weekday + 5) % 7
-
-        return Array(repeating: nil, count: leading)
-            + (1...count).map { Optional($0) }
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(monthStart.formatted(.dateTime.month(.wide)))
-                .font(.system(size: 14, weight: .bold))
-                .foregroundStyle(Theme.ink)
-
-            LazyVGrid(
-                columns: Array(
-                    repeating: GridItem(.flexible(), spacing: 0),
-                    count: 7
-                ),
-                spacing: 1
-            ) {
-                ForEach(
-                    Array("MTWTFSS".enumerated()),
-                    id: \.offset
-                ) { _, letter in
-                    Text(String(letter))
-                        .font(.system(size: 8, weight: .semibold))
-                        .foregroundStyle(Theme.subtle)
-                }
-
-                ForEach(
-                    Array(cells.enumerated()),
-                    id: \.offset
-                ) { _, day in
-
-                    if let day {
-                        let calendar = mondayCalendar
-                        let date = calendar.date(
-                            byAdding: .day,
-                            value: day - 1,
-                            to: monthStart
-                        )!
-
-                        let isToday = calendar.isDate(
-                            date,
-                            inSameDayAs: today
-                        )
-
-                        let isSelected = calendar.isDate(
-                            date,
-                            inSameDayAs: selected
-                        )
-
-                        Button(
-                            intent: SelectDayIntent(
-                                timestamp: date.timeIntervalSince1970
-                            )
-                        ) {
-                            VStack(spacing: 0) {
-                                Text("\(day)")
-                                    .font(
-                                        .system(
-                                            size: 9,
-                                            weight: .semibold
-                                        )
-                                    )
-                                    .foregroundStyle(Theme.ink)
-                                    .frame(width: 16, height: 16)
-                                    .background(
-                                        isToday
-                                            ? Theme.todayPurple
-                                            : .clear,
-                                        in: Circle()
-                                    )
-                                    .overlay {
-                                        Circle()
-                                            .stroke(
-                                                isSelected
-                                                    ? Theme.ink
-                                                    : .clear,
-                                                lineWidth: 1.2
-                                            )
-                                    }
-
-                                Circle()
-                                    .fill(
-                                        eventDays.contains(day)
-                                            ? Theme.subtle.opacity(0.5)
-                                            : .clear
-                                    )
-                                    .frame(width: 2, height: 2)
-                            }
-                            .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.plain)
-
-                    } else {
-                        Color.clear.frame(height: 18)
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Month + Agenda
-
-struct MonthAgendaView: View {
-    let entry: DayEntry
-
-    var body: some View {
-        let calendar = mondayCalendar
-
-        let monthStart = calendar.date(
-            from: calendar.dateComponents(
-                [.year, .month],
-                from: entry.date
-            )
-        )!
-
-        let monthEnd = calendar.date(
-            byAdding: .month,
-            value: 1,
-            to: monthStart
-        )!
-
-        let events = EventLoader.events(
-            from: monthStart,
-            to: monthEnd
-        )
-
-        let eventDays = Set(
-            events.map {
-                calendar.component(.day, from: $0.start)
-            }
-        )
-
-        let selected = calendar.isDate(
-            entry.selected,
-            equalTo: entry.date,
-            toGranularity: .month
-        ) ? entry.selected : entry.date
-
-        HStack(alignment: .top, spacing: 12) {
-            MonthGrid(
-                monthStart: monthStart,
-                today: entry.date,
-                selected: selected,
-                eventDays: eventDays
-            )
-            .frame(maxWidth: .infinity)
-
-            DayDetails(
-                day: selected,
-                events: eventsOn(selected, from: events),
-                maxShown: 2,
-                titleLines: 2
-            )
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(8)
-        .containerBackground(Theme.cardBg, for: .widget)
-    }
-}
-
-struct MonthAgendaWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "MonthAgendaWidget",
-            provider: DayProvider()
-        ) { entry in
-            MonthAgendaView(entry: entry)
-        }
-        .configurationDisplayName("Month + Agenda")
-        .description("Month calendar. Tap a date to see its events.")
-        .supportedFamilies([.systemMedium])
-    }
-}
-
-// MARK: - Large Month + Agenda
-
-struct LargeMonthAgendaView: View {
-    let entry: DayEntry
-
-    var body: some View {
-        let calendar = mondayCalendar
-
-        let monthStart = calendar.date(
-            from: calendar.dateComponents(
-                [.year, .month],
-                from: entry.date
-            )
-        )!
-
-        let monthEnd = calendar.date(
-            byAdding: .month,
-            value: 1,
-            to: monthStart
-        )!
-
-        let events = EventLoader.events(
-            from: monthStart,
-            to: monthEnd
-        )
-
-        let selected = calendar.isDate(
-            entry.selected,
-            equalTo: entry.date,
-            toGranularity: .month
-        ) ? entry.selected : entry.date
-
-        VStack(alignment: .leading, spacing: 9) {
-            Text(monthStart.formatted(.dateTime.month(.wide).year()))
-                .font(.system(size: 19, weight: .bold))
-                .foregroundStyle(Theme.ink)
-
-            MonthGrid(
-                monthStart: monthStart,
-                today: entry.date,
-                selected: selected,
-                eventDays: Set(
-                    events.map {
-                        calendar.component(.day, from: $0.start)
-                    }
-                )
-            )
-
-            Rectangle()
-                .fill(Theme.ink.opacity(0.15))
-                .frame(height: 1)
-
-            Text("AGENDA")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Theme.subtle)
-
-            if eventsOn(selected, from: events).isEmpty {
-                Text("No events for this day")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Theme.subtle)
-            } else {
-                ForEach(
-                    eventsOn(selected, from: events).prefix(5)
-                ) { event in
-                    CalendarEventLink(event: event)
-                }
-            }
-
-            Spacer(minLength: 0)
-        }
-        .padding(12)
-        .containerBackground(Theme.cardBg, for: .widget)
-    }
-}
-
-struct LargeMonthAgendaWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "LargeMonthAgendaWidget",
-            provider: DayProvider()
-        ) { entry in
-            LargeMonthAgendaView(entry: entry)
-        }
-        .configurationDisplayName("Large Month + Agenda")
-        .description("A larger monthly calendar and daily agenda.")
-        .supportedFamilies([.systemLarge])
-    }
-}
-
-// MARK: - Year progress
-
-struct YearProgressView: View {
-    let entry: DayEntry
-
-    var body: some View {
         let calendar = Calendar.current
-        let year = calendar.component(.year, from: entry.date)
+        let start = calendar.startOfDay(for: selectedDate)
 
-        let day = calendar.ordinality(
-            of: .day,
-            in: .year,
-            for: entry.date
-        ) ?? 1
-
-        let total = calendar.range(
-            of: .day,
-            in: .year,
-            for: entry.date
-        )?.count ?? 365
-
-        let progress = Double(day) / Double(total)
-        let percent = Int((progress * 100).rounded())
-        let left = total - day
-
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("\(year)")
-                    .font(.system(size: 22, weight: .bold))
-
-                Spacer()
-
-                Text("\(percent)%")
-                    .font(.system(size: 22, weight: .bold))
-            }
-
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Theme.ink.opacity(0.15))
-
-                    Capsule()
-                        .fill(Theme.ink)
-                        .frame(width: geometry.size.width * progress)
-                }
-            }
-            .frame(height: 5)
-
-            HStack {
-                Text("\(percent)% of this year has passed")
-                Spacer()
-                Text("\(left) days left")
-            }
-            .font(.system(size: 10))
-
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(Theme.ink)
-        .padding(10)
-        .containerBackground(Theme.cardBg, for: .widget)
-    }
-}
-
-struct YearProgressWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "YearProgressWidget",
-            provider: DayProvider()
-        ) { entry in
-            YearProgressView(entry: entry)
-        }
-        .configurationDisplayName("Year Progress")
-        .description("See how much of the year has passed.")
-        .supportedFamilies([.systemMedium, .systemSmall])
-    }
-}
-
-// MARK: - Week strip
-
-struct WeekStripView: View {
-    let entry: DayEntry
-
-    var body: some View {
-        let calendar = mondayCalendar
-        let week = calendar.dateInterval(
-            of: .weekOfYear,
-            for: entry.date
-        )!
-
-        let events = EventLoader.events(
-            from: week.start,
-            to: week.end
-        )
-
-        let days = (0..<7).compactMap {
-            calendar.date(
-                byAdding: .day,
-                value: $0,
-                to: week.start
-            )
-        }
-
-        let selected = week.contains(entry.selected)
-            ? entry.selected
-            : entry.date
-
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .top, spacing: 3) {
-                ForEach(days, id: \.self) { day in
-                    let dayEvents = eventsOn(day, from: events)
-                    let isToday = calendar.isDate(
-                        day,
-                        inSameDayAs: entry.date
-                    )
-                    let isSelected = calendar.isDate(
-                        day,
-                        inSameDayAs: selected
-                    )
-
-                    Button(
-                        intent: SelectDayIntent(
-                            timestamp: day.timeIntervalSince1970
-                        )
-                    ) {
-                        VStack(spacing: 2) {
-                            Text(day.formatted(.dateTime.weekday(.abbreviated)))
-                                .font(.system(size: 9))
-                                .foregroundStyle(Theme.subtle)
-
-                            Text(day.formatted(.dateTime.day()))
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(
-                                    isToday ? .white : Theme.ink
-                                )
-                                .frame(width: 22, height: 22)
-                                .background(
-                                    isToday ? Theme.todayDark : .clear,
-                                    in: Circle()
-                                )
-                                .overlay {
-                                    Circle().stroke(
-                                        isSelected && !isToday
-                                            ? Theme.ink
-                                            : .clear,
-                                        lineWidth: 1.2
-                                    )
-                                }
-
-                            HStack(spacing: 2) {
-                                ForEach(dayEvents.prefix(3)) { event in
-                                    Circle()
-                                        .fill(event.color)
-                                        .frame(width: 5, height: 5)
-                                }
-                            }
-                            .frame(height: 5)
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-
-            Rectangle()
-                .fill(Theme.ink.opacity(0.12))
-                .frame(height: 1)
-
-            DayDetails(
-                day: selected,
-                events: eventsOn(selected, from: events),
-                maxShown: 2,
-                titleLines: 1
-            )
-        }
-        .padding(8)
-        .containerBackground(Theme.cardBg, for: .widget)
-    }
-}
-
-struct WeekStripWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "WeekStripWidget",
-            provider: DayProvider()
-        ) { entry in
-            WeekStripView(entry: entry)
-        }
-        .configurationDisplayName("Week Strip")
-        .description("Seven-day calendar with daily events.")
-        .supportedFamilies([.systemMedium])
-    }
-}
-
-
-
-// MARK: - Countdown configuration
-
-struct CountdownConfiguration: WidgetConfigurationIntent {
-    static var title: LocalizedStringResource = "Countdown Settings"
-
-    static var description = IntentDescription(
-        "Choose a date to count down to."
-    )
-
-    @Parameter(title: "Countdown title")
-    var countdownTitle: String
-
-    @Parameter(title: "Target date")
-    var targetDate: Date
-
-    init() {
-        countdownTitle = "My Deadline"
-        targetDate = Calendar.current.date(
-            byAdding: .day,
-            value: 30,
-            to: Date()
-        ) ?? Date()
-    }
-}
-
-// MARK: - Countdown entry
-
-struct CountdownEntry: TimelineEntry {
-    let date: Date
-    let title: String
-    let targetDate: Date
-}
-
-// MARK: - Countdown provider
-
-struct CountdownProvider: AppIntentTimelineProvider {
-    func placeholder(in context: Context) -> CountdownEntry {
-        CountdownEntry(
-            date: .now,
-            title: "My Deadline",
-            targetDate: Date().addingTimeInterval(30 * 86400)
-        )
-    }
-
-    func snapshot(
-        for configuration: CountdownConfiguration,
-        in context: Context
-    ) async -> CountdownEntry {
-        makeEntry(configuration)
-    }
-
-    func timeline(
-        for configuration: CountdownConfiguration,
-        in context: Context
-    ) async -> Timeline<CountdownEntry> {
-        let entry = makeEntry(configuration)
-
-        return Timeline(
-            entries: [entry],
-            policy: .after(Date().addingTimeInterval(3600))
-        )
-    }
-
-    private func makeEntry(
-        _ configuration: CountdownConfiguration
-    ) -> CountdownEntry {
-        CountdownEntry(
-            date: .now,
-            title: configuration.countdownTitle,
-            targetDate: configuration.targetDate
-        )
-    }
-}
-
-// MARK: - Countdown view
-
-struct CountdownView: View {
-    let entry: CountdownEntry
-
-    @Environment(\.widgetFamily) private var family
-
-    private var daysRemaining: Int {
-        let calendar = Calendar.current
-
-        return calendar.dateComponents(
-            [
-                .day
-            ],
-            from: calendar.startOfDay(for: entry.date),
-            to: calendar.startOfDay(for: entry.targetDate)
-        ).day ?? 0
-    }
-
-    private var status: String {
-        if daysRemaining < 0 {
-            return "Date passed"
-        }
-
-        if daysRemaining == 0 {
-            return "Today!"
-        }
-
-        if daysRemaining == 1 {
-            return "1 day left"
-        }
-
-        return "\(daysRemaining) days left"
-    }
-
-    @ViewBuilder
-    var body: some View {
-        switch family {
-        case .accessoryInline:
-            Text("\(entry.title): \(status)")
-
-        case .accessoryCircular:
-            VStack(spacing: 1) {
-                Text("\(max(daysRemaining, 0))")
-                    .font(.system(size: 23, weight: .bold))
-                Text("DAYS")
-                    .font(.system(size: 9, weight: .bold))
-            }
-
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.title)
-                    .font(.headline)
-                    .lineLimit(1)
-
-                Text(status)
-                    .font(.title3.bold())
-
-                Text(entry.targetDate.formatted(date: .abbreviated, time: .omitted))
-                    .font(.caption)
-            }
-
-        default:
-            VStack(alignment: .leading, spacing: 8) {
-                Text(entry.title)
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(Theme.subtle)
-                    .lineLimit(1)
-
-                Text("\(max(daysRemaining, 0))")
-                    .font(.system(size: 42, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-
-                Text(status)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(Theme.subtle)
-
-                Spacer(minLength: 0)
-
-                Text(entry.targetDate.formatted(date: .long, time: .omitted))
-                    .font(.system(size: 10))
-                    .foregroundStyle(Theme.subtle)
-            }
-            .padding(12)
-            .containerBackground(Theme.cardBg, for: .widget)
-        }
-    }
-}
-
-// MARK: - Countdown widget
-
-struct CountdownWidget: Widget {
-    var body: some WidgetConfiguration {
-        AppIntentConfiguration(
-            kind: "CountdownWidget",
-            intent: CountdownConfiguration.self,
-            provider: CountdownProvider()
-        ) { entry in
-            CountdownView(entry: entry)
-        }
-        .configurationDisplayName("Countdown")
-        .description("Count down to an important date.")
-        .supportedFamilies([
-            .systemSmall,
-            .systemMedium,
-            .accessoryInline,
-            .accessoryCircular,
-            .accessoryRectangular
-        ])
-    }
-}
-
-// MARK: - Lock Screen calendar
-
-struct LockScreenCalendarView: View {
-    let entry: DayEntry
-
-    @Environment(\.widgetFamily) private var family
-
-    @ViewBuilder
-    var body: some View {
-        switch family {
-        case .accessoryInline:
-            Text(
-                entry.date.formatted(
-                    .dateTime.weekday(.abbreviated)
-                        .month(.abbreviated)
-                        .day()
-                )
-            )
-
-        case .accessoryCircular:
-            VStack(spacing: 1) {
-                Text(entry.date.formatted(.dateTime.month(.abbreviated)))
-                    .font(.system(size: 9, weight: .bold))
-
-                Text(entry.date.formatted(.dateTime.day()))
-                    .font(.system(size: 23, weight: .bold))
-            }
-
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.date.formatted(.dateTime.weekday(.wide)))
-                    .font(.headline)
-
-                Text(entry.date.formatted(.dateTime.day().month(.wide)))
-                    .font(.title2.bold())
-
-                Text(entry.date.formatted(.dateTime.year()))
-                    .font(.caption)
-            }
-
-        default:
-            EmptyView()
-        }
-    }
-}
-
-struct LockScreenCalendarWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "LockScreenCalendarWidget",
-            provider: DayProvider()
-        ) { entry in
-            LockScreenCalendarView(entry: entry)
-        }
-        .configurationDisplayName("Lock Screen Calendar")
-        .description("See today's date on your Lock Screen.")
-        .supportedFamilies([
-            .accessoryInline,
-            .accessoryCircular,
-            .accessoryRectangular
-        ])
-    }
-}
-
-// MARK: - Lock Screen year progress
-
-struct LockScreenYearProgressView: View {
-    let entry: DayEntry
-
-    @Environment(\.widgetFamily) private var family
-
-    private var progress: Double {
-        let calendar = Calendar.current
-
-        let day = calendar.ordinality(
-            of: .day,
-            in: .year,
-            for: entry.date
-        ) ?? 1
-
-        let total = calendar.range(
-            of: .day,
-            in: .year,
-            for: entry.date
-        )?.count ?? 365
-
-        return Double(day) / Double(total)
-    }
-
-    @ViewBuilder
-    var body: some View {
-        let percent = Int((progress * 100).rounded())
-
-        switch family {
-        case .accessoryInline:
-            Text("Year \(percent)% complete")
-
-        case .accessoryCircular:
-            Gauge(value: progress) {
-                Text("YEAR")
-            } currentValueLabel: {
-                Text("\(percent)%")
-                    .font(.system(size: 12, weight: .bold))
-            }
-            .gaugeStyle(.accessoryCircular)
-
-        case .accessoryRectangular:
-            VStack(alignment: .leading, spacing: 4) {
-                Text("YEAR PROGRESS")
-                    .font(.caption2.bold())
-
-                Text("\(percent)% complete")
-                    .font(.headline)
-
-                ProgressView(value: progress)
-            }
-
-        default:
-            EmptyView()
-        }
-    }
-}
-
-struct LockScreenYearWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "LockScreenYearWidget",
-            provider: DayProvider()
-        ) { entry in
-            LockScreenYearProgressView(entry: entry)
-        }
-        .configurationDisplayName("Lock Screen Year Progress")
-        .description("Track your yearly progress.")
-        .supportedFamilies([
-            .accessoryInline,
-            .accessoryCircular,
-            .accessoryRectangular
-        ])
-    }
-}
-
-// MARK: - Reminders model
-
-struct PlannerReminder: Identifiable {
-    let id: String
-    let title: String
-    let dueDate: Date?
-}
-
-// MARK: - Reminders entry
-
-struct ReminderEntry: TimelineEntry {
-    let date: Date
-    let reminders: [PlannerReminder]
-}
-
-// MARK: - Reminders provider
-
-struct ReminderProvider: TimelineProvider {
-    func placeholder(in context: Context) -> ReminderEntry {
-        ReminderEntry(date: .now, reminders: [])
-    }
-
-    func getSnapshot(
-        in context: Context,
-        completion: @escaping (ReminderEntry) -> Void
-    ) {
-        loadReminders { reminders in
-            completion(
-                ReminderEntry(date: .now, reminders: reminders)
-            )
-        }
-    }
-
-    func getTimeline(
-        in context: Context,
-        completion: @escaping (Timeline<ReminderEntry>) -> Void
-    ) {
-        loadReminders { reminders in
-            let entry = ReminderEntry(
-                date: .now,
-                reminders: reminders
-            )
-
-            completion(
-                Timeline(
-                    entries: [entry],
-                    policy: .after(Date().addingTimeInterval(900))
-                )
-            )
-        }
-    }
-
-    private func loadReminders(
-        completion: @escaping ([PlannerReminder]) -> Void
-    ) {
-        let store = EKEventStore()
-        let calendar = Calendar.current
-        let start = calendar.startOfDay(for: Date())
-
-        let end = calendar.date(
+        guard let end = calendar.date(
             byAdding: .day,
             value: 1,
             to: start
-        )!
+        ) else {
+            selectedDayEvents = []
+            return
+        }
+
+        let predicate = store.predicateForEvents(
+            withStart: start,
+            end: end,
+            calendars: nil
+        )
+
+        selectedDayEvents = store.events(matching: predicate)
+            .sorted { $0.startDate < $1.startDate }
+            .map {
+                PlannerEvent(
+                    id: $0.eventIdentifier ?? UUID().uuidString,
+                    title: $0.title ?? "Untitled event",
+                    start: $0.startDate,
+                    end: $0.endDate
+                )
+            }
+    }
+
+    // MARK: Select Date
+
+    func selectDate(_ date: Date) {
+        let normalizedDate = Calendar.current.startOfDay(for: date)
+
+        selectedDate = normalizedDate
+
+        SharedDaySelection.save(normalizedDate)
+
+        loadSelectedDayEvents()
+
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+
+    // MARK: Synchronise Date From Widget
+
+    func syncSelectedDateFromWidget() {
+        guard let sharedDate = SharedDaySelection.current() else {
+            return
+        }
+
+        if !Calendar.current.isDate(
+            selectedDate,
+            inSameDayAs: sharedDate
+        ) {
+            selectedDate = sharedDate
+            loadSelectedDayEvents()
+        }
+    }
+
+    // MARK: Today's Reminders
+
+    func loadTasks() {
+        guard remindersStatus == "Access granted" else {
+            tasks = []
+            return
+        }
+
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+
+        guard let end = calendar.date(
+            byAdding: .day,
+            value: 1,
+            to: start
+        ) else {
+            tasks = []
+            return
+        }
 
         let predicate = store.predicateForIncompleteReminders(
             withDueDateStarting: nil,
@@ -1227,9 +324,10 @@ struct ReminderProvider: TimelineProvider {
             calendars: nil
         )
 
-        store.fetchReminders(matching: predicate) { reminders in
-            let items = (reminders ?? []).compactMap { reminder
-                -> PlannerReminder? in
+        store.fetchReminders(matching: predicate) { [weak self] reminders in
+
+            let result = (reminders ?? []).compactMap {
+                reminder -> PlannerTask? in
 
                 guard let components = reminder.dueDateComponents,
                       let due = calendar.date(from: components),
@@ -1238,245 +336,756 @@ struct ReminderProvider: TimelineProvider {
                     return nil
                 }
 
-                return PlannerReminder(
+                return PlannerTask(
                     id: reminder.calendarItemIdentifier,
-                    title: reminder.title ?? "Untitled reminder",
+                    title: reminder.title ?? "Untitled task",
                     dueDate: due
                 )
             }
 
-            completion(items)
+            Task { @MainActor in
+                self?.tasks = result
+            }
+        }
+    }
+
+    // MARK: Complete Reminder
+
+    func completeTask(_ task: PlannerTask) {
+        guard let reminder = store.calendarItem(
+            withIdentifier: task.id
+        ) as? EKReminder else {
+            return
+        }
+
+        reminder.isCompleted = true
+        reminder.completionDate = Date()
+
+        do {
+            try store.save(reminder, commit: true)
+
+            loadTasks()
+
+            WidgetCenter.shared.reloadAllTimelines()
+
+        } catch {
+            print("Could not complete reminder: \(error)")
         }
     }
 }
 
-// MARK: - Reminders view
+// MARK: - App Entry
 
-struct RemindersView: View {
-    let entry: ReminderEntry
+@main
+struct PlannerApp: App {
 
-    @Environment(\.widgetFamily) private var family
+    @StateObject private var planner = PlannerStore()
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+                .environmentObject(planner)
+                .preferredColorScheme(.light)
+        }
+    }
+}
+
+// MARK: - Main Navigation
+
+struct ContentView: View {
+
+    @EnvironmentObject var planner: PlannerStore
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
-        let limit = family == .systemSmall ? 3 : 5
+        TabView {
 
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text("Today's Tasks")
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundStyle(Theme.ink)
+            HomeView()
+                .tabItem {
+                    Label("Home", systemImage: "house.fill")
+                }
 
-                Spacer()
+            CalendarScreen()
+                .tabItem {
+                    Label("Calendar", systemImage: "calendar")
+                }
 
-                Text("\(entry.reminders.count)")
-                    .font(.system(size: 12, weight: .bold))
-                    .foregroundStyle(Theme.subtle)
+            TasksScreen()
+                .tabItem {
+                    Label("Tasks", systemImage: "checkmark.circle")
+                }
 
-                RefreshButton()
+            ProgressScreen()
+                .tabItem {
+                    Label("Progress", systemImage: "chart.bar.fill")
+                }
+
+            SettingsScreen()
+                .tabItem {
+                    Label("Settings", systemImage: "gearshape")
+                }
+        }
+        .tint(PlannerTheme.purple)
+        .onAppear {
+            planner.refreshData()
+            planner.syncSelectedDateFromWidget()
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active {
+                planner.syncSelectedDateFromWidget()
+                planner.refreshData()
+            }
+        }
+    }
+}
+
+// MARK: - Home Dashboard
+
+struct HomeView: View {
+
+    @EnvironmentObject var planner: PlannerStore
+
+    private var dateText: String {
+        Date.now.formatted(
+            .dateTime.weekday(.wide).day().month(.wide).year()
+        )
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView(showsIndicators: false) {
+
+                VStack(alignment: .leading, spacing: 22) {
+
+                    HStack {
+                        VStack(alignment: .leading, spacing: 5) {
+
+                            Text("Planner Widgets")
+                                .font(.system(size: 25, weight: .bold))
+                                .foregroundStyle(PlannerTheme.brown)
+
+                            Text(dateText)
+                                .font(.subheadline)
+                                .foregroundStyle(PlannerTheme.muted)
+                        }
+
+                        Spacer()
+
+                        Image(systemName: "calendar.badge.clock")
+                            .font(.system(size: 25))
+                            .foregroundStyle(PlannerTheme.purple)
+                            .padding(13)
+                            .background(
+                                PlannerTheme.lightPurple,
+                                in: RoundedRectangle(cornerRadius: 16)
+                            )
+                    }
+
+                    VStack(alignment: .leading, spacing: 7) {
+
+                        Text("Good morning!")
+                            .font(.system(size: 27, weight: .bold))
+                            .foregroundStyle(PlannerTheme.brown)
+
+                        Text("Let's make today productive.")
+                            .font(.system(size: 15))
+                            .foregroundStyle(PlannerTheme.muted)
+                    }
+
+                    HStack(spacing: 10) {
+
+                        Image(systemName: "calendar")
+                            .foregroundStyle(PlannerTheme.purple)
+
+                        Text("Your day at a glance")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(PlannerTheme.brown)
+
+                        Spacer()
+
+                        Image(systemName: "chevron.right")
+                            .foregroundStyle(PlannerTheme.muted)
+                    }
+                    .padding(15)
+                    .background(
+                        PlannerTheme.card,
+                        in: RoundedRectangle(cornerRadius: 17)
+                    )
+
+                    SectionHeading(title: "Today's Schedule")
+
+                    VStack(spacing: 0) {
+
+                        if planner.calendarStatus != "Access granted" {
+
+                            EmptyAccessView(
+                                message: "Allow Calendar access to see your events."
+                            )
+
+                        } else if planner.events.isEmpty {
+
+                            EmptyMessage(
+                                icon: "calendar",
+                                message: "No events scheduled for today."
+                            )
+
+                        } else {
+
+                            ForEach(planner.events.prefix(4)) { event in
+
+                                HStack(spacing: 12) {
+
+                                    RoundedRectangle(cornerRadius: 3)
+                                        .fill(PlannerTheme.purple)
+                                        .frame(width: 4, height: 42)
+
+                                    VStack(alignment: .leading, spacing: 5) {
+
+                                        Text(event.title)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundStyle(PlannerTheme.brown)
+
+                                        Text(
+                                            event.start.formatted(
+                                                date: .omitted,
+                                                time: .shortened
+                                            )
+                                        )
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(PlannerTheme.muted)
+                                    }
+
+                                    Spacer()
+                                }
+                                .padding(13)
+
+                                if event.id != planner.events.prefix(4).last?.id {
+                                    Divider().padding(.leading, 28)
+                                }
+                            }
+                        }
+                    }
+                    .background(
+                        PlannerTheme.card,
+                        in: RoundedRectangle(cornerRadius: 18)
+                    )
+
+                    SectionHeading(title: "Today's Tasks")
+
+                    VStack(spacing: 0) {
+
+                        if planner.remindersStatus != "Access granted" {
+
+                            EmptyAccessView(
+                                message: "Allow Reminders access to see your tasks."
+                            )
+
+                        } else if planner.tasks.isEmpty {
+
+                            EmptyMessage(
+                                icon: "checkmark.circle",
+                                message: "No reminders due today. Enjoy your free time!"
+                            )
+
+                        } else {
+
+                            ForEach(planner.tasks.prefix(4)) { task in
+
+                                HStack(spacing: 11) {
+
+                                    Button {
+                                        planner.completeTask(task)
+                                    } label: {
+                                        Image(systemName: "circle")
+                                            .font(.system(size: 20))
+                                            .foregroundStyle(PlannerTheme.purple)
+                                    }
+
+                                    Text(task.title)
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundStyle(PlannerTheme.brown)
+
+                                    Spacer()
+                                }
+                                .padding(13)
+
+                                if task.id != planner.tasks.prefix(4).last?.id {
+                                    Divider().padding(.leading, 42)
+                                }
+                            }
+                        }
+                    }
+                    .background(
+                        PlannerTheme.card,
+                        in: RoundedRectangle(cornerRadius: 18)
+                    )
+
+                    SectionHeading(title: "Your Progress")
+
+                    HStack(spacing: 12) {
+
+                        ProgressCard(
+                            title: "Year Progress",
+                            value: yearProgress,
+                            detail: "\(yearProgress)% completed",
+                            icon: "chart.pie.fill"
+                        )
+
+                        ProgressCard(
+                            title: "Countdown",
+                            value: nil,
+                            detail: "Your important dates",
+                            icon: "hourglass"
+                        )
+                    }
+
+                    Button {
+                        planner.refreshData()
+                    } label: {
+
+                        Label(
+                            "Refresh your planner",
+                            systemImage: "arrow.clockwise"
+                        )
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(PlannerTheme.purple)
+                        .frame(maxWidth: .infinity)
+                        .padding(14)
+                        .background(
+                            PlannerTheme.lightPurple.opacity(0.55),
+                            in: RoundedRectangle(cornerRadius: 15)
+                        )
+                    }
+                }
+                .padding(18)
+            }
+            .background(PlannerTheme.background.ignoresSafeArea())
+            .toolbar(.hidden, for: .navigationBar)
+        }
+    }
+
+    private var yearProgress: Int {
+        let calendar = Calendar.current
+
+        let day = calendar.ordinality(
+            of: .day,
+            in: .year,
+            for: Date()
+        ) ?? 1
+
+        let total = calendar.range(
+            of: .day,
+            in: .year,
+            for: Date()
+        )?.count ?? 365
+
+        return Int(
+            (Double(day) / Double(total) * 100).rounded()
+        )
+    }
+}
+
+// MARK: - Reusable Components
+
+struct SectionHeading: View {
+
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.system(size: 18, weight: .bold))
+            .foregroundStyle(PlannerTheme.brown)
+    }
+}
+
+struct EmptyMessage: View {
+
+    let icon: String
+    let message: String
+
+    var body: some View {
+        VStack(spacing: 8) {
+
+            Image(systemName: icon)
+                .font(.system(size: 23))
+                .foregroundStyle(PlannerTheme.purple)
+
+            Text(message)
+                .font(.system(size: 13))
+                .foregroundStyle(PlannerTheme.muted)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(20)
+    }
+}
+
+struct EmptyAccessView: View {
+
+    let message: String
+
+    var body: some View {
+        EmptyMessage(
+            icon: "lock.open",
+            message: message
+        )
+    }
+}
+
+struct ProgressCard: View {
+
+    let title: String
+    let value: Int?
+    let detail: String
+    let icon: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+
+            Image(systemName: icon)
+                .font(.system(size: 22))
+                .foregroundStyle(PlannerTheme.purple)
+
+            Text(title)
+                .font(.system(size: 14, weight: .bold))
+                .foregroundStyle(PlannerTheme.brown)
+
+            if let value {
+
+                Text("\(value)%")
+                    .font(.system(size: 26, weight: .bold))
+                    .foregroundStyle(PlannerTheme.purple)
+
+                ProgressView(
+                    value: Double(value),
+                    total: 100
+                )
+                .tint(PlannerTheme.purple)
             }
 
-            if entry.reminders.isEmpty {
-                Spacer()
+            Text(detail)
+                .font(.system(size: 11))
+                .foregroundStyle(PlannerTheme.muted)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(
+            PlannerTheme.card,
+            in: RoundedRectangle(cornerRadius: 18)
+        )
+    }
+}
 
-                Text("No reminders due today")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Theme.subtle)
+// MARK: - Calendar Screen
 
-                Spacer()
-            } else {
-                ForEach(entry.reminders.prefix(limit)) { reminder in
-                    HStack(spacing: 7) {
-                        Button(
-                            intent: CompleteReminderIntent(
-                                reminderID: reminder.id
-                            )
-                        ) {
-                            Image(systemName: "circle")
-                                .font(.system(size: 16))
-                                .foregroundStyle(Theme.subtle)
-                        }
-                        .buttonStyle(.plain)
+struct CalendarScreen: View {
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(reminder.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Theme.ink)
-                                .lineLimit(1)
+    @EnvironmentObject var planner: PlannerStore
 
-                            if let due = reminder.dueDate {
+    var body: some View {
+        NavigationStack {
+
+            VStack(spacing: 16) {
+
+                VStack(alignment: .leading, spacing: 10) {
+
+                    Text("Choose a date")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(PlannerTheme.brown)
+
+                    DatePicker(
+                        "Selected date",
+                        selection: Binding(
+                            get: {
+                                planner.selectedDate
+                            },
+                            set: {
+                                planner.selectDate($0)
+                            }
+                        ),
+                        displayedComponents: .date
+                    )
+                    .datePickerStyle(.graphical)
+                    .tint(PlannerTheme.purple)
+                }
+                .padding(15)
+                .background(
+                    PlannerTheme.card,
+                    in: RoundedRectangle(cornerRadius: 18)
+                )
+
+                HStack {
+
+                    Text(
+                        planner.selectedDate.formatted(
+                            .dateTime.weekday(.wide)
+                                .day()
+                                .month(.wide)
+                        )
+                    )
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundStyle(PlannerTheme.brown)
+
+                    Spacer()
+
+                    Button {
+                        planner.selectDate(Date())
+                    } label: {
+                        Text("Today")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(PlannerTheme.purple)
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                if planner.calendarStatus != "Access granted" {
+
+                    EmptyAccessView(
+                        message: "Allow Calendar access to see your events."
+                    )
+
+                } else if planner.selectedDayEvents.isEmpty {
+
+                    EmptyMessage(
+                        icon: "calendar",
+                        message: "No events scheduled for this date."
+                    )
+
+                } else {
+
+                    List {
+                        ForEach(planner.selectedDayEvents) { event in
+
+                            VStack(alignment: .leading, spacing: 6) {
+
+                                Text(event.title)
+                                    .fontWeight(.semibold)
+                                    .foregroundStyle(PlannerTheme.brown)
+
                                 Text(
-                                    due.formatted(
+                                    event.start.formatted(
                                         date: .omitted,
                                         time: .shortened
                                     )
                                 )
-                                .font(.system(size: 9))
-                                .foregroundStyle(Theme.subtle)
+                                .font(.caption)
+                                .foregroundStyle(PlannerTheme.muted)
                             }
+                            .padding(.vertical, 5)
+                            .listRowBackground(PlannerTheme.card)
                         }
+                    }
+                    .scrollContentBackground(.hidden)
+                }
 
-                        Spacer(minLength: 0)
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+            .background(PlannerTheme.background.ignoresSafeArea())
+            .navigationTitle("Calendar")
+            .toolbar {
+
+                ToolbarItem(placement: .topBarTrailing) {
+
+                    Button {
+                        planner.refreshData()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
                     }
                 }
-
-                if entry.reminders.count > limit {
-                    Text("+\(entry.reminders.count - limit) more tasks")
-                        .font(.system(size: 9))
-                        .foregroundStyle(Theme.subtle)
-                }
-
-                Spacer(minLength: 0)
+            }
+            .onAppear {
+                planner.syncSelectedDateFromWidget()
+                planner.loadSelectedDayEvents()
             }
         }
-        .padding(12)
-        .containerBackground(Theme.cardBg, for: .widget)
     }
 }
 
-// MARK: - Reminders widget
+// MARK: - Tasks Screen
 
-struct RemindersWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "RemindersWidget",
-            provider: ReminderProvider()
-        ) { entry in
-            RemindersView(entry: entry)
-        }
-        .configurationDisplayName("Today's Reminders")
-        .description("View and complete today's reminders.")
-        .supportedFamilies([
-            .systemSmall,
-            .systemMedium
-        ])
-    }
-}
+struct TasksScreen: View {
 
-// MARK: - Next event entry
-
-struct NextEventEntry: TimelineEntry {
-    let date: Date
-    let event: CalEvent?
-}
-
-// MARK: - Next event provider
-
-struct NextEventProvider: TimelineProvider {
-    func placeholder(in context: Context) -> NextEventEntry {
-        NextEventEntry(date: .now, event: nil)
-    }
-
-    func getSnapshot(
-        in context: Context,
-        completion: @escaping (NextEventEntry) -> Void
-    ) {
-        completion(makeEntry())
-    }
-
-    func getTimeline(
-        in context: Context,
-        completion: @escaping (Timeline<NextEventEntry>) -> Void
-    ) {
-        completion(
-            Timeline(
-                entries: [makeEntry()],
-                policy: .after(Date().addingTimeInterval(900))
-            )
-        )
-    }
-
-    private func makeEntry() -> NextEventEntry {
-        let now = Date()
-
-        let end = Calendar.current.date(
-            byAdding: .day,
-            value: 30,
-            to: now
-        )!
-
-        let event = EventLoader.events(
-            from: now,
-            to: end
-        ).first
-
-        return NextEventEntry(date: now, event: event)
-    }
-}
-
-// MARK: - Next event view
-
-struct NextEventView: View {
-    let entry: NextEventEntry
+    @EnvironmentObject var planner: PlannerStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("NEXT EVENT")
-                .font(.system(size: 10, weight: .bold))
-                .foregroundStyle(Theme.subtle)
+        NavigationStack {
 
-            if let event = entry.event {
-                Text(event.title)
-                    .font(.system(size: 17, weight: .bold))
-                    .foregroundStyle(Theme.ink)
-                    .lineLimit(2)
+            List {
 
-                Text(
-                    event.start.formatted(
-                        date: .abbreviated,
-                        time: .shortened
-                    )
-                )
-                .font(.system(size: 12))
-                .foregroundStyle(Theme.subtle)
+                Section("Today's Tasks") {
 
-                Spacer(minLength: 0)
+                    if planner.remindersStatus != "Access granted" {
 
-                CalendarEventLink(event: event)
-            } else {
-                Text("No upcoming events")
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(Theme.ink)
+                        Text("Allow Reminders access to see your tasks.")
+                            .foregroundStyle(.secondary)
 
-                Spacer()
+                    } else if planner.tasks.isEmpty {
+
+                        Text("No reminders due today.")
+                            .foregroundStyle(.secondary)
+
+                    } else {
+
+                        ForEach(planner.tasks) { task in
+
+                            HStack {
+
+                                Button {
+                                    planner.completeTask(task)
+                                } label: {
+                                    Image(systemName: "circle")
+                                        .foregroundStyle(PlannerTheme.purple)
+                                }
+
+                                Text(task.title)
+                                    .foregroundStyle(PlannerTheme.brown)
+                            }
+                        }
+                    }
+                }
             }
+            .scrollContentBackground(.hidden)
+            .background(PlannerTheme.background)
+            .navigationTitle("Tasks")
         }
-        .padding(12)
-        .containerBackground(Theme.cardBg, for: .widget)
     }
 }
 
-// MARK: - Next event widget
+// MARK: - Progress Screen
 
-struct NextEventWidget: Widget {
-    var body: some WidgetConfiguration {
-        StaticConfiguration(
-            kind: "NextEventWidget",
-            provider: NextEventProvider()
-        ) { entry in
-            NextEventView(entry: entry)
+struct ProgressScreen: View {
+
+    private var yearProgress: Double {
+        let calendar = Calendar.current
+
+        let day = calendar.ordinality(
+            of: .day,
+            in: .year,
+            for: Date()
+        ) ?? 1
+
+        let total = calendar.range(
+            of: .day,
+            in: .year,
+            for: Date()
+        )?.count ?? 365
+
+        return Double(day) / Double(total)
+    }
+
+    var body: some View {
+        NavigationStack {
+
+            VStack(spacing: 22) {
+
+                Image(systemName: "chart.pie.fill")
+                    .font(.system(size: 45))
+                    .foregroundStyle(PlannerTheme.purple)
+
+                Text("Your Year in Progress")
+                    .font(.title2.bold())
+                    .foregroundStyle(PlannerTheme.brown)
+
+                Text("\(Int(yearProgress * 100))%")
+                    .font(.system(size: 45, weight: .bold))
+                    .foregroundStyle(PlannerTheme.purple)
+
+                ProgressView(value: yearProgress)
+                    .tint(PlannerTheme.purple)
+                    .padding(.horizontal, 25)
+
+                Text("Keep making progress, one day at a time.")
+                    .foregroundStyle(PlannerTheme.muted)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(PlannerTheme.background.ignoresSafeArea())
+            .navigationTitle("Progress")
         }
-        .configurationDisplayName("Next Event")
-        .description("See your next upcoming calendar event.")
-        .supportedFamilies([
-            .systemSmall,
-            .systemMedium
-        ])
     }
 }
 
-// MARK: - Widget bundle
+// MARK: - Settings Screen
 
-@main
-struct PlannerWidgetBundle: WidgetBundle {
-    var body: some Widget {
-        MonthAgendaWidget()
-        LargeMonthAgendaWidget()
-        YearProgressWidget()
-        WeekStripWidget()
-        CountdownWidget()
-        LockScreenCalendarWidget()
-        LockScreenYearWidget()
-        RemindersWidget()
-        NextEventWidget()
+struct SettingsScreen: View {
+
+    @EnvironmentObject var planner: PlannerStore
+
+    var body: some View {
+        NavigationStack {
+
+            List {
+
+                Section("Permissions") {
+
+                    VStack(alignment: .leading, spacing: 8) {
+
+                        Label(
+                            "Calendar Access",
+                            systemImage: "calendar"
+                        )
+
+                        Text(planner.calendarStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Button("Allow Calendar Access") {
+                            Task {
+                                await planner.requestCalendarAccess()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 5)
+
+                    VStack(alignment: .leading, spacing: 8) {
+
+                        Label(
+                            "Reminders Access",
+                            systemImage: "checkmark.circle"
+                        )
+
+                        Text(planner.remindersStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Button("Allow Reminders Access") {
+                            Task {
+                                await planner.requestRemindersAccess()
+                            }
+                        }
+                    }
+                    .padding(.vertical, 5)
+                }
+
+                Section("Planner Widgets") {
+
+                    Label(
+                        "Home Screen Widgets",
+                        systemImage: "square.grid.2x2"
+                    )
+
+                    Label(
+                        "Lock Screen Widgets",
+                        systemImage: "lock"
+                    )
+
+                    Label(
+                        "Countdowns",
+                        systemImage: "hourglass"
+                    )
+                }
+
+                Section("About") {
+
+                    Text("Planner Widgets")
+
+                    Text("Your productivity companion.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(PlannerTheme.background)
+            .navigationTitle("Settings")
+        }
     }
 }
